@@ -9,6 +9,7 @@ use crate::clock::{BariClock, ClockError, PostAccept, TransitionReport};
 use crate::hashcash::{self, HASHCASH_HEADER_HEADER, HASHCASH_NONCE_HEADER};
 use crate::operator;
 use crate::ops;
+use crate::reject_log::{RejectLog, RejectReason};
 use crate::storage::StoredPortableIndex;
 use crate::{decode_hash32, encode_bitcoin_id, encode_hash32, Hash32};
 use axum::body::to_bytes;
@@ -51,12 +52,12 @@ pub fn health_json(tip: u32) -> String {
     .to_string()
 }
 
-/// Producer stops on this sentence. The waypoint itself was rejected.
-const PROOF_REJECTED_BODY: &str = "X-Bari-Hashcash-Nonce rejected";
-
 #[derive(Clone)]
 pub struct BariService {
     state: Arc<Mutex<ServiceState>>,
+    origin: Arc<str>,
+    hashcash_bits: u32,
+    rejects: Arc<RejectLog>,
 }
 
 impl BariService {
@@ -92,11 +93,15 @@ impl BariService {
                 "local".to_owned()
             }
         });
+        let origin: String = origin.into();
         Self {
+            origin: Arc::from(origin.as_str()),
+            hashcash_bits,
+            rejects: Arc::new(RejectLog::new()),
             state: Arc::new(Mutex::new(ServiceState {
                 clock,
                 hashcash_bits,
-                origin: origin.into(),
+                origin,
                 ops_fixture,
                 instance,
                 started: std::time::SystemTime::now(),
@@ -217,6 +222,31 @@ impl BariService {
         self.queue_len()
     }
 
+    fn proof_rejected_early(&self, waypoint: &Hash32, nonce: u64, header: &[u8; 80]) -> bool {
+        let (tip, plane) = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            br1_view(&state.clock.current_tip(), state.clock.network())
+        };
+        let derived = derived_for(header, &self.origin);
+        if derived.hash != tip.hash
+            && derived.hash != tip.previous
+            && (header[4..36] != tip.hash
+                || pcoc::br1_window(header, &tip, plane) == pcoc::br1::Br1Window::Outside)
+        {
+            return true;
+        }
+        let challenge = derived.challenge.unwrap_or_else(|| {
+            let challenge = hashcash::challenge(&self.origin, &derived.hash);
+            remember_challenge(header, &self.origin, challenge);
+            challenge
+        });
+        let digest = hashcash::hashcash_digest(&challenge, waypoint, nonce);
+        hashcash::leading_zero_bits(&digest) < self.hashcash_bits
+    }
+
     /// Verify the paid rule against the fee header and append under one lock.
     /// A tip poll cannot land between the proof check and the pool write.
     ///
@@ -285,6 +315,58 @@ fn br1_view(
     (br1_tip, plane)
 }
 
+struct Derived {
+    header: [u8; 80],
+    origin: Arc<str>,
+    hash: Hash32,
+    challenge: Option<Hash32>,
+}
+
+thread_local! {
+    static DERIVED: std::cell::RefCell<Option<Derived>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct DerivedView {
+    hash: Hash32,
+    challenge: Option<Hash32>,
+}
+
+fn derived_for(header: &[u8; 80], origin: &Arc<str>) -> DerivedView {
+    DERIVED.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(entry) = slot.as_ref() {
+            if entry.header == *header && *entry.origin == **origin {
+                return DerivedView {
+                    hash: entry.hash,
+                    challenge: entry.challenge,
+                };
+            }
+        }
+        let hash = hashcash::header_hash(header);
+        *slot = Some(Derived {
+            header: *header,
+            origin: origin.clone(),
+            hash,
+            challenge: None,
+        });
+        DerivedView {
+            hash,
+            challenge: None,
+        }
+    })
+}
+
+fn remember_challenge(header: &[u8; 80], origin: &Arc<str>, challenge: Hash32) {
+    DERIVED.with(|cell| {
+        if let Some(entry) = cell.borrow_mut().as_mut() {
+            if entry.header == *header && *entry.origin == **origin {
+                entry.challenge = Some(challenge);
+            }
+        }
+    });
+}
+
 enum PaidAccept {
     Appended,
     AlreadyHeld,
@@ -331,23 +413,43 @@ fn log_waypoint(
     }
 }
 
+fn note_reject(
+    service: &BariService,
+    reason: RejectReason,
+    waypoint: Option<&Hash32>,
+    extra: Option<serde_json::Value>,
+) {
+    if service.rejects.record(reason) {
+        log_waypoint(
+            service,
+            false,
+            StatusCode::from_u16(reason.status()).expect("reject status"),
+            reason.text(),
+            waypoint,
+            extra,
+        );
+    }
+}
+
+fn reject_response(
+    service: &BariService,
+    reason: RejectReason,
+    waypoint: Option<&Hash32>,
+    extra: Option<serde_json::Value>,
+) -> Response {
+    note_reject(service, reason, waypoint, extra);
+    (
+        StatusCode::from_u16(reason.status()).expect("reject status"),
+        reason.text(),
+    )
+        .into_response()
+}
+
 async fn submit_waypoint(State(service): State<BariService>, request: Request) -> Response {
     if request.headers().get(header::CONTENT_TYPE)
         != Some(&HeaderValue::from_static("application/octet-stream"))
     {
-        log_waypoint(
-            &service,
-            false,
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Content-Type must be application/octet-stream",
-            None,
-            None,
-        );
-        return (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Content-Type must be application/octet-stream",
-        )
-            .into_response();
+        return reject_response(&service, RejectReason::ContentType, None, None);
     }
     let nonce_header = HeaderName::from_static(HASHCASH_NONCE_HEADER);
     let nonce = match request
@@ -357,37 +459,9 @@ async fn submit_waypoint(State(service): State<BariService>, request: Request) -
     {
         Some(raw) => match hashcash::parse_nonce(raw) {
             Some(n) => n,
-            None => {
-                log_waypoint(
-                    &service,
-                    false,
-                    StatusCode::BAD_REQUEST,
-                    "X-Bari-Hashcash-Nonce must be an unsigned decimal integer",
-                    None,
-                    None,
-                );
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "X-Bari-Hashcash-Nonce must be an unsigned decimal integer",
-                )
-                    .into_response();
-            }
+            None => return reject_response(&service, RejectReason::NonceMalformed, None, None),
         },
-        None => {
-            log_waypoint(
-                &service,
-                false,
-                StatusCode::BAD_REQUEST,
-                "X-Bari-Hashcash-Nonce header required",
-                None,
-                None,
-            );
-            return (
-                StatusCode::BAD_REQUEST,
-                "X-Bari-Hashcash-Nonce header required",
-            )
-                .into_response();
-        }
+        None => return reject_response(&service, RejectReason::NonceMissing, None, None),
     };
     let fee_header_name = HeaderName::from_static(HASHCASH_HEADER_HEADER);
     let fee_header = match request
@@ -397,53 +471,29 @@ async fn submit_waypoint(State(service): State<BariService>, request: Request) -
         .and_then(hashcash::parse_fee_header)
     {
         Some(header) => header,
-        None => {
-            log_waypoint(
-                &service,
-                false,
-                StatusCode::BAD_REQUEST,
-                "X-Bari-Hashcash-Header must be 160 lowercase hex digits",
-                None,
-                None,
-            );
-            return (
-                StatusCode::BAD_REQUEST,
-                "X-Bari-Hashcash-Header must be 160 lowercase hex digits",
-            )
-                .into_response();
-        }
+        None => return reject_response(&service, RejectReason::HeaderMalformed, None, None),
     };
     let body = match to_bytes(request.into_body(), 33).await {
         Ok(body) => body,
-        Err(_) => {
-            log_waypoint(
-                &service,
-                false,
-                StatusCode::BAD_REQUEST,
-                "body must be exactly 32 raw bytes",
-                None,
-                None,
-            );
-            return (StatusCode::BAD_REQUEST, "body must be exactly 32 raw bytes").into_response();
-        }
+        Err(_) => return reject_response(&service, RejectReason::BodyTooLong, None, None),
     };
     let Ok(waypoint) = <[u8; 32]>::try_from(body.as_ref()) else {
-        log_waypoint(
-            &service,
-            false,
-            StatusCode::BAD_REQUEST,
-            "body must be exactly 32 raw bytes",
-            None,
-            Some(json!({ "body_len": body.len() })),
-        );
         service
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clock
             .note_malformed();
-        return (StatusCode::BAD_REQUEST, "body must be exactly 32 raw bytes").into_response();
+        return reject_response(
+            &service,
+            RejectReason::BodyLength,
+            None,
+            Some(json!({ "body_len": body.len() })),
+        );
     };
+    if service.proof_rejected_early(&waypoint, nonce, &fee_header) {
+        return reject_response(&service, RejectReason::ProofRejected, Some(&waypoint), None);
+    }
     match service.accept_paid(waypoint, nonce, &fee_header) {
         Ok(PaidAccept::Appended) => {
             log_waypoint(
@@ -485,15 +535,7 @@ async fn submit_waypoint(State(service): State<BariService>, request: Request) -
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
         Ok(PaidAccept::Rejected) => {
-            log_waypoint(
-                &service,
-                false,
-                StatusCode::PAYMENT_REQUIRED,
-                PROOF_REJECTED_BODY,
-                Some(&waypoint),
-                None,
-            );
-            (StatusCode::PAYMENT_REQUIRED, PROOF_REJECTED_BODY).into_response()
+            reject_response(&service, RejectReason::ProofRejected, Some(&waypoint), None)
         }
         Err(error) => {
             log_waypoint(
@@ -776,6 +818,7 @@ mod tests {
     use crate::encode_hash32;
     use crate::hashcash;
     use crate::proof::CanonicalPathBody;
+    use crate::reject_log::PROOF_REJECTED_BODY;
     use crate::storage::{FileStore, StoredInclusion};
     use std::sync::Mutex;
     use tower::ServiceExt;
@@ -2021,5 +2064,327 @@ mod tests {
                 (key.to_owned(), value.to_owned())
             })
             .collect()
+    }
+
+    fn tip_with(hash: Hash32, previous: Option<Hash32>) -> ChainTip {
+        ChainTip {
+            hash,
+            previous_hash: previous,
+            height: 5,
+            time: Some(1_700_000_000),
+            bits: hashcash::SYNTH_NBITS,
+            period_first_time: 1_699_000_000,
+        }
+    }
+
+    fn unsolved_nonce(header: &[u8; 80], waypoint: &Hash32) -> u64 {
+        let challenge = hashcash::challenge(TEST_ORIGIN, &hashcash::header_hash(header));
+        let mut nonce = 0u64;
+        while hashcash::verify(&challenge, waypoint, nonce, TEST_BITS) {
+            nonce += 1;
+        }
+        nonce
+    }
+
+    fn solved_nonce(header: &[u8; 80], waypoint: &Hash32) -> u64 {
+        let challenge = hashcash::challenge(TEST_ORIGIN, &hashcash::header_hash(header));
+        hashcash::solve(&challenge, waypoint, TEST_BITS)
+    }
+
+    #[test]
+    fn early_reject_decides_exactly_like_the_paid_rule() {
+        let current = stamp_header();
+        let before =
+            hashcash::assemble_header(&[0x22; 32], 1_700_000_050, hashcash::SYNTH_NBITS, 2);
+        let tip_hash = hashcash::header_hash(&current);
+        let before_hash = hashcash::header_hash(&before);
+        let mut after =
+            hashcash::assemble_header(&tip_hash, 1_700_000_200, hashcash::SYNTH_NBITS, 0);
+        let tip = tip_with(tip_hash, Some(before_hash));
+        let (br1_tip, plane) = br1_view(&tip, "signet");
+        let mut found_after = false;
+        for nonce in 0..2_000_000u32 {
+            after[76..80].copy_from_slice(&nonce.to_le_bytes());
+            if pcoc::br1_window(&after, &br1_tip, plane) == pcoc::br1::Br1Window::After {
+                found_after = true;
+                break;
+            }
+        }
+        assert!(found_after, "no header with a valid After window found");
+        let after_wrong_bits = {
+            let mut header = after;
+            header[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
+            header
+        };
+        let after_no_pow =
+            hashcash::assemble_header(&tip_hash, 1, hashcash::SYNTH_NBITS, 0xffff_fff0);
+        let outside = hashcash::assemble_header(&[0x77; 32], 1, hashcash::SYNTH_NBITS, 7);
+        let outside_previous_matches_other =
+            hashcash::assemble_header(&before_hash, 1, hashcash::SYNTH_NBITS, 7);
+        let headers = [
+            current,
+            before,
+            after,
+            after_wrong_bits,
+            after_no_pow,
+            outside,
+            outside_previous_matches_other,
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let chain = Arc::new(ControllableChain::new(tip));
+        let clock = BariClock::open(chain, FileStore::open(temp.path()).unwrap()).unwrap();
+        let service = BariService::with_hashcash_bits(clock, TEST_BITS, TEST_ORIGIN);
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for header in headers {
+            for round in 0..6u8 {
+                let waypoint = [round.wrapping_mul(37).wrapping_add(header[5]); 32];
+                let nonces = [
+                    solved_nonce(&header, &waypoint),
+                    unsolved_nonce(&header, &waypoint),
+                    0,
+                    u64::MAX,
+                ];
+                for nonce in nonces {
+                    let expected_reject = hashcash::paid_rule(
+                        &waypoint,
+                        &nonce.to_string(),
+                        &hex::encode(header),
+                        TEST_ORIGIN,
+                        &br1_tip,
+                        plane,
+                        TEST_BITS,
+                    ) != 204;
+                    let first = service.proof_rejected_early(&waypoint, nonce, &header);
+                    let second = service.proof_rejected_early(&waypoint, nonce, &header);
+                    assert_eq!(first, expected_reject);
+                    assert_eq!(second, expected_reject);
+                    if expected_reject {
+                        rejected += 1;
+                    } else {
+                        accepted += 1;
+                    }
+                }
+            }
+        }
+        assert!(accepted > 0 && rejected > 0, "{accepted} {rejected}");
+    }
+
+    #[test]
+    fn early_reject_cache_does_not_leak_across_origins_or_headers() {
+        let header = stamp_header();
+        let temp = tempfile::tempdir().unwrap();
+        let chain = Arc::new(ControllableChain::new(tip_with(stamp_hash(), None)));
+        let clock = BariClock::open(chain, FileStore::open(temp.path()).unwrap()).unwrap();
+        let here = BariService::with_hashcash_bits(clock, TEST_BITS, TEST_ORIGIN);
+        let waypoint = [0x31u8; 32];
+        let nonce = solved_nonce(&header, &waypoint);
+        assert!(!here.proof_rejected_early(&waypoint, nonce, &header));
+        let temp2 = tempfile::tempdir().unwrap();
+        let chain2 = Arc::new(ControllableChain::new(tip_with(stamp_hash(), None)));
+        let clock2 = BariClock::open(chain2, FileStore::open(temp2.path()).unwrap()).unwrap();
+        let elsewhere = BariService::with_hashcash_bits(clock2, TEST_BITS, "https://other.test");
+        assert!(elsewhere.proof_rejected_early(&waypoint, nonce, &header));
+        assert!(!here.proof_rejected_early(&waypoint, nonce, &header));
+    }
+
+    #[tokio::test]
+    async fn every_reject_reason_keeps_its_status_and_body() {
+        let (service, router) = app();
+        let header = stamp_header();
+        let waypoint = [0x55u8; 32];
+        let bad = unsolved_nonce(&header, &waypoint);
+        let build = |content_type: Option<&str>,
+                     nonce: Option<String>,
+                     header_hex: Option<String>,
+                     body: Vec<u8>| {
+            let mut request = axum::http::Request::post("/waypoint");
+            if let Some(value) = content_type {
+                request = request.header(header::CONTENT_TYPE, value);
+            }
+            if let Some(value) = nonce {
+                request = request.header("X-Bari-Hashcash-Nonce", value);
+            }
+            if let Some(value) = header_hex {
+                request = request.header("X-Bari-Hashcash-Header", value);
+            }
+            request.body(axum::body::Body::from(body)).unwrap()
+        };
+        let ok_type = Some("application/octet-stream");
+        let good_header = Some(hex::encode(header));
+        let cases = vec![
+            (
+                build(
+                    Some("text/plain"),
+                    Some(bad.to_string()),
+                    good_header.clone(),
+                    waypoint.to_vec(),
+                ),
+                415,
+                "Content-Type must be application/octet-stream",
+            ),
+            (
+                build(
+                    None,
+                    Some(bad.to_string()),
+                    good_header.clone(),
+                    waypoint.to_vec(),
+                ),
+                415,
+                "Content-Type must be application/octet-stream",
+            ),
+            (
+                build(ok_type, None, good_header.clone(), waypoint.to_vec()),
+                400,
+                "X-Bari-Hashcash-Nonce header required",
+            ),
+            (
+                build(
+                    ok_type,
+                    Some("01".into()),
+                    good_header.clone(),
+                    waypoint.to_vec(),
+                ),
+                400,
+                "X-Bari-Hashcash-Nonce must be an unsigned decimal integer",
+            ),
+            (
+                build(
+                    ok_type,
+                    Some("-1".into()),
+                    good_header.clone(),
+                    waypoint.to_vec(),
+                ),
+                400,
+                "X-Bari-Hashcash-Nonce must be an unsigned decimal integer",
+            ),
+            (
+                build(ok_type, Some(bad.to_string()), None, waypoint.to_vec()),
+                400,
+                "X-Bari-Hashcash-Header must be 160 lowercase hex digits",
+            ),
+            (
+                build(
+                    ok_type,
+                    Some(bad.to_string()),
+                    Some(hex::encode(header).to_uppercase()),
+                    waypoint.to_vec(),
+                ),
+                400,
+                "X-Bari-Hashcash-Header must be 160 lowercase hex digits",
+            ),
+            (
+                build(
+                    ok_type,
+                    Some(bad.to_string()),
+                    Some("ab".into()),
+                    waypoint.to_vec(),
+                ),
+                400,
+                "X-Bari-Hashcash-Header must be 160 lowercase hex digits",
+            ),
+            (
+                build(
+                    ok_type,
+                    Some(bad.to_string()),
+                    good_header.clone(),
+                    vec![0; 31],
+                ),
+                400,
+                "body must be exactly 32 raw bytes",
+            ),
+            (
+                build(
+                    ok_type,
+                    Some(bad.to_string()),
+                    good_header.clone(),
+                    vec![0; 33],
+                ),
+                400,
+                "body must be exactly 32 raw bytes",
+            ),
+            (
+                build(
+                    ok_type,
+                    Some(bad.to_string()),
+                    good_header.clone(),
+                    vec![0; 4096],
+                ),
+                400,
+                "body must be exactly 32 raw bytes",
+            ),
+            (
+                build(
+                    ok_type,
+                    Some(bad.to_string()),
+                    good_header.clone(),
+                    waypoint.to_vec(),
+                ),
+                402,
+                "X-Bari-Hashcash-Nonce rejected",
+            ),
+            (
+                build(
+                    ok_type,
+                    Some(solved_nonce(&header, &waypoint).to_string()),
+                    Some(hex::encode(hashcash::assemble_header(
+                        &[0x09; 32],
+                        1,
+                        hashcash::SYNTH_NBITS,
+                        9,
+                    ))),
+                    waypoint.to_vec(),
+                ),
+                402,
+                "X-Bari-Hashcash-Nonce rejected",
+            ),
+        ];
+        for (request, status, body) in cases {
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{body}");
+            assert_eq!(response_text(response).await, body);
+        }
+        assert_eq!(service.pool_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_reject_flood_is_counted_not_logged_and_valid_posts_still_land() {
+        let (service, router) = app();
+        let header = stamp_header();
+        let flood_waypoint = [0x66u8; 32];
+        let bad = unsolved_nonce(&header, &flood_waypoint);
+        let marker = encode_hash32(&flood_waypoint);
+        let before = ops_for(crate::ops::WAYPOINT_REJECT, &marker).len();
+        for _ in 0..200 {
+            let request = axum::http::Request::post("/waypoint")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("X-Bari-Hashcash-Nonce", bad.to_string())
+                .header("X-Bari-Hashcash-Header", hex::encode(header))
+                .body(axum::body::Body::from(flood_waypoint.to_vec()))
+                .unwrap();
+            assert_eq!(router.clone().oneshot(request).await.unwrap().status(), 402);
+        }
+        let logged = ops_for(crate::ops::WAYPOINT_REJECT, &marker).len() - before;
+        assert!(
+            logged as u64 <= crate::reject_log::DETAIL_LINES_PER_SECOND + 10,
+            "{logged}"
+        );
+        assert!(logged >= 1);
+        let summary = service.rejects.take_summary().expect("counted");
+        assert_eq!(summary["reasons"]["proof_rejected"], 200);
+        let valid = [0x67u8; 32];
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(paid_post(valid.to_vec()))
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(service.pool_len(), 1);
+        let held = ops_for(crate::ops::WAYPOINT_ACCEPT, &encode_hash32(&valid));
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0]["reason"], "appended");
     }
 }

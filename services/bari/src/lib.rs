@@ -19,6 +19,7 @@ pub mod operator;
 pub(crate) mod ops;
 pub mod pool;
 pub mod proof;
+mod reject_log;
 pub mod storage;
 pub mod synth_commit;
 mod utxo;
