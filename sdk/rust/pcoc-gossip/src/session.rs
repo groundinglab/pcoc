@@ -15,7 +15,7 @@
 //! [`PEER_QUORUM_BOUND`] elapses, the read fails closed. The next read tries
 //! again.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +55,8 @@ const HEADER_SYNC_BUDGET: Duration = Duration::from_secs(60);
 /// gap does not start this timer.
 pub const PEER_QUORUM_BOUND: Duration =
     Duration::from_secs(HEADER_PEER_SILENCE.as_secs() + HEADER_SYNC_BUDGET.as_secs());
+
+const MAX_UNADOPTED_WALK: usize = 1_000_000;
 
 trait Pipe: Send {
     fn send_all(&mut self, bytes: &[u8]) -> io::Result<()>;
@@ -170,7 +172,11 @@ impl ScriptInner {
         if !found {
             return Vec::new();
         }
-        self.headers[start..].to_vec()
+        self.headers[start..]
+            .iter()
+            .take(MAX_HEADERS)
+            .copied()
+            .collect()
     }
 }
 
@@ -459,6 +465,8 @@ struct Peer {
     caught_up: bool,
     tip: [u8; 32],
     extra: Vec<[u8; 80]>,
+    extra_by_hash: HashMap<[u8; 32], [u8; 80]>,
+    view: Option<(u64, Chain)>,
     /// First header this peer announced that is not on the adopted chain.
     announced_at: Option<u64>,
     connected_at: u64,
@@ -476,6 +484,8 @@ impl Peer {
             caught_up: false,
             tip,
             extra: Vec::new(),
+            extra_by_hash: HashMap::new(),
+            view: None,
             announced_at: None,
             connected_at,
         }
@@ -493,6 +503,7 @@ impl Peer {
 pub struct Session {
     peers: Vec<Peer>,
     chain: Chain,
+    chain_generation: u64,
     supply: Box<dyn PeerSupply>,
     time: Time,
     opened: bool,
@@ -560,6 +571,7 @@ impl Session {
         Self {
             peers,
             chain,
+            chain_generation: 0,
             supply,
             time,
             opened: false,
@@ -818,7 +830,7 @@ impl Session {
         let mut locator = self.chain.locator();
         let peer_tip = self.peers[index].tip;
         if !locator.contains(&peer_tip) {
-            locator.push(peer_tip);
+            locator.insert(0, peer_tip);
         }
         let payload = encode_getheaders(&locator, &[0u8; 32]);
         self.peers[index].asked = true;
@@ -874,29 +886,45 @@ impl Session {
             return Ok(Pump::Progress);
         }
         let mut peer = 0;
+        let mut removed = false;
         while peer < self.peers.len() {
             self.peers[peer].caught_up = false;
             match self.send_getheaders(peer)? {
-                Pump::Removed => {}
+                Pump::Removed => removed = true,
                 Pump::Idle | Pump::Progress => peer += 1,
             }
         }
-        Ok(Pump::Progress)
+        if removed {
+            Ok(Pump::Removed)
+        } else {
+            Ok(Pump::Progress)
+        }
     }
 
     /// Validate `header` against this peer's view. A failure leaves the peer unchanged.
     fn consider(&mut self, index: usize, header: [u8; 80]) -> Result<(), String> {
-        let mut scratch = self.chain.clone();
-        for prior in &self.peers[index].extra {
-            scratch.stage(*prior).map_err(|fault| fault.message())?;
+        let generation = self.chain_generation;
+        let stale = self.peers[index]
+            .view
+            .as_ref()
+            .is_none_or(|(built, _)| *built != generation);
+        if stale {
+            let mut view = self.chain.clone();
+            for prior in &self.peers[index].extra {
+                view.stage(*prior).map_err(|fault| fault.message())?;
+            }
+            self.peers[index].view = Some((generation, view));
         }
-        scratch.stage(header).map_err(|fault| fault.message())?;
         let hash = header_hash(&header);
         let now = self.now_ms();
         let on_chain = self.chain.contains(&hash);
         let peer = &mut self.peers[index];
-        if !peer.extra.iter().any(|have| header_hash(have) == hash) {
+        if let Some((_, view)) = peer.view.as_mut() {
+            view.stage(header).map_err(|fault| fault.message())?;
+        }
+        if !peer.extra_by_hash.contains_key(&hash) {
             peer.extra.push(header);
+            peer.extra_by_hash.insert(hash, header);
         }
         peer.tip = hash;
         if !on_chain && peer.announced_at.is_none() {
@@ -1047,7 +1075,7 @@ impl Session {
         }
         let mut path = Vec::new();
         let mut cursor = hash;
-        for _ in 0..10_000 {
+        for _ in 0..MAX_UNADOPTED_WALK {
             if self.chain.contains(&cursor) {
                 break;
             }
@@ -1061,6 +1089,7 @@ impl Session {
             return Err("inconsistent chain".to_owned());
         }
         path.reverse();
+        self.chain_generation = self.chain_generation.wrapping_add(1);
         for header in path {
             self.chain.append(header).map_err(|fault| fault.message())?;
         }
@@ -1093,7 +1122,7 @@ impl Session {
     /// `true` when walking previous-hash links from `from` reaches `target`.
     fn reaches(&self, from: [u8; 32], target: [u8; 32]) -> bool {
         let mut hash = from;
-        for _ in 0..10_000 {
+        for _ in 0..MAX_UNADOPTED_WALK {
             if hash == target {
                 return true;
             }
@@ -1111,14 +1140,9 @@ impl Session {
     }
 
     fn find_extra(&self, hash: [u8; 32]) -> Option<[u8; 80]> {
-        for peer in &self.peers {
-            for header in &peer.extra {
-                if header_hash(header) == hash {
-                    return Some(*header);
-                }
-            }
-        }
-        None
+        self.peers
+            .iter()
+            .find_map(|peer| peer.extra_by_hash.get(&hash).copied())
     }
 
     fn clear_adopted_announcements(&mut self) {
@@ -1127,6 +1151,8 @@ impl Session {
             if peer.tip == tip {
                 peer.announced_at = None;
                 peer.extra.clear();
+                peer.extra_by_hash.clear();
+                peer.view = None;
             }
         }
     }
@@ -1505,6 +1531,26 @@ mod tests {
         assert_eq!(session.adopted_hash(), anchor_hash);
         assert_ne!(session.adopted_hash(), header_hash(&good));
         assert!(session.now_ms() >= 3_000);
+    }
+
+    #[test]
+    fn a_gap_longer_than_one_headers_message_opens_at_the_shared_tip() {
+        let (chain, _anchor, anchor_hash) = fixed_chain();
+        let mut headers = Vec::new();
+        let mut prev = anchor_hash;
+        for i in 0..(2 * MAX_HEADERS + 500) {
+            let header = child(prev, 1_700_000_100 + i as u32);
+            prev = header_hash(&header);
+            headers.push(header);
+        }
+        let peers = vec![
+            ScriptedPeer::new(anchor_hash, headers.clone(), false),
+            ScriptedPeer::new(anchor_hash, headers.clone(), false),
+        ];
+        let mut session = Session::from_scripted(chain, peers, Duration::from_secs(2)).unwrap();
+        let tip = session.opening_tip().unwrap();
+        assert_eq!(tip.hash, prev);
+        assert_eq!(tip.height, 80 + headers.len() as u64);
     }
 
     /// Manual read-only check against mainnet peers. `cargo test` does not run it.
