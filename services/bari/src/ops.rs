@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 
 pub const WAYPOINT_ACCEPT: &str = "bari.ops.waypoint.accept";
 pub const WAYPOINT_REJECT: &str = "bari.ops.waypoint.reject";
+pub const WAYPOINT_REJECT_SUMMARY: &str = "bari.ops.waypoint.refusals";
 pub const OPEN_POOL_ADMIT: &str = "bari.ops.open_pool.admit";
 pub const SEAL: &str = "bari.ops.seal";
 /// One line per seal decision: block D, its p10, the trigger, the bid, and
